@@ -30,7 +30,8 @@ import apkgen
 from core import (MAP_PRESETS, PAIR_CODE_TTL, all_settings, audit, bind_pair, db,
                   ensure_pair_code, get_admin_session, get_json_setting, hash_password,
                   init_db, now, one, pair_code_left, pair_id_of, partner_of, resolve_map,
-                  rows, set_setting, tail_log, test_smtp, unbind_pair, verify_password)
+                  rows, set_setting, tail_log, test_smtp, throttle_clear, throttle_hit,
+                  throttle_wait, unbind_pair, verify_password)
 
 log = core.setup_logging("admin")
 
@@ -58,6 +59,18 @@ templates.env.filters["ts"] = lambda v: (
 templates.env.filters["dt"] = lambda v: (
     time.strftime("%m-%d %H:%M", time.localtime(int(v))) if str(v).isdigit() else str(v)
 )
+
+
+@app.middleware("http")
+async def _viewer_readonly(request: Request, call_next):
+    """只读管理员（role=viewer）只能看页面，不能执行任何写操作。"""
+    path = request.url.path
+    if (request.method not in ("GET", "HEAD", "OPTIONS")
+            and path.startswith("/admin") and path not in ("/admin/login", "/admin/password")):
+        sess = get_admin_session(request.cookies.get("eonest_admin"))
+        if sess and sess.get("role") == "viewer":
+            return HTMLResponse("只读管理员账号不能执行此操作", status_code=403)
+    return await call_next(request)
 
 
 def render(request: Request, name: str, **ctx) -> HTMLResponse:
@@ -101,16 +114,26 @@ def login_page(request: Request):
 @app.post("/admin/login", response_class=HTMLResponse)
 async def login_submit(request: Request, username: str = Form(...),
                        password: str = Form(...)):
-    username = username.strip()
+    username = username.strip()[:60]
+    ip = ip_of(request)
+    user_key = f"admin_login:user:{username}"
+    ip_key = f"admin_login:ip:{ip}"
     with db() as conn:
+        wait = throttle_wait(conn, user_key, 5, 900) or throttle_wait(conn, ip_key, 20, 900)
+        if wait:
+            return render(request, "login.html",
+                          error=f"登录失败次数过多，请 {max(1, (wait + 59) // 60)} 分钟后再试")
         a = one(conn, "SELECT * FROM admins WHERE username=?", (username,))
         ok_pw = bool(a) and verify_password(password, a["password_hash"])
         if not ok_pw or a["status"] != "active":
-            audit(conn, username, "admin_login_fail", "", ip_of(request))
-            log.warning("后台登录失败 user=%s ip=%s", username, ip_of(request))
+            throttle_hit(conn, user_key, 900)
+            throttle_hit(conn, ip_key, 900)
+            audit(conn, username, "admin_login_fail", "", ip)
+            log.warning("后台登录失败 user=%s ip=%s", username, ip)
             return render(request, "login.html", error="账号或密码错误，或账号已停用")
+        throttle_clear(conn, user_key)
         conn.execute("UPDATE admins SET last_login_at=? WHERE id=?", (now(), a["id"]))
-        audit(conn, username, "admin_login", "管理后台登录", ip_of(request))
+        audit(conn, username, "admin_login", "管理后台登录", ip)
         token = core.create_admin_session(conn, a["id"], a["username"])
     log.info("后台登录成功 user=%s", username)
     resp = RedirectResponse("/admin", status_code=303)
@@ -422,7 +445,8 @@ def user_clear(request: Request, uid: int):
         if not u:
             return RedirectResponse("/admin/users?msg=没找到这个用户", status_code=303)
         p = one(conn, "SELECT id FROM pairs WHERE uid_a=? OR uid_b=?", (uid, uid))
-        pid = str(p["id"]) if p else ""
+        # 业务表的 pair_id 是 pair_id_of() 生成的 p{min(uid)}，不是 pairs.id
+        pid = pair_id_of(conn, int(uid)) if p else ""
         killed = 0
         if pid:
             post_ids = [r["id"] for r in rows(conn, "SELECT id FROM posts WHERE pair_id=?", (pid,))]
@@ -1593,10 +1617,6 @@ def export_users(request: Request):
                     headers={"Content-Disposition": 'attachment; filename="users.csv"'})
 
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8001")))
-
 # =========================================================================
 # 版本 / 反馈 / 测试用户（1.3.21 新增）
 # =========================================================================
@@ -1718,3 +1738,8 @@ def user_tester(request: Request, uid: int, is_tester: str = Form("0")):
         audit(conn, sess["username"], "user_tester", f"{uid}={v}", ip_of(request))
     return RedirectResponse("/admin/users?msg=" + urllib.parse.quote(
         "已设为测试用户" if v else "已取消测试用户"), status_code=303)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8001")))
