@@ -50,9 +50,22 @@ public class PhotoSaver {
         }).start();
     }
 
+    static boolean sameOrigin(URL a, URL b) {
+        if (!a.getProtocol().equalsIgnoreCase(b.getProtocol())) return false;
+        if (!a.getHost().equalsIgnoreCase(b.getHost())) return false;
+        return effectivePort(a) == effectivePort(b);
+    }
+
+    static int effectivePort(URL u) {
+        int p = u.getPort();
+        if (p > 0) return p;
+        return "https".equalsIgnoreCase(u.getProtocol()) ? 443 : 80;
+    }
+
     static byte[] fetch(String url, String token, int depth) throws Exception {
         if (depth > 3) return null;
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        URL base = new URL(url);
+        HttpURLConnection c = (HttpURLConnection) base.openConnection();
         c.setConnectTimeout(15000);
         c.setReadTimeout(30000);
         c.setInstanceFollowRedirects(false);
@@ -65,12 +78,10 @@ public class PhotoSaver {
             String loc = c.getHeaderField("Location");
             c.disconnect();
             if (loc == null) return null;
-            if (loc.startsWith("/")) {
-                URL base = new URL(url);
-                loc = base.getProtocol() + "://" + base.getHost()
-                        + (base.getPort() > 0 ? ":" + base.getPort() : "") + loc;
-            }
-            return fetch(loc, token, depth + 1);
+            URL next = new URL(base, loc);
+            // 只有同源重定向才继续带登录态，避免被 302 引到第三方时泄露 token
+            String nextToken = sameOrigin(base, next) ? token : null;
+            return fetch(next.toExternalForm(), nextToken, depth + 1);
         }
         if (code != 200) { c.disconnect(); return null; }
         InputStream in = c.getInputStream();

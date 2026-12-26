@@ -193,9 +193,15 @@ CREATE INDEX IF NOT EXISTS idx_admin_sessions ON admin_sessions(admin_id);
 
 CREATE TABLE IF NOT EXISTS verify_codes (
   email TEXT NOT NULL, code TEXT NOT NULL, purpose TEXT NOT NULL,
-  expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_codes_email ON verify_codes(email);
+
+-- 简单的滑动窗口限流计数（登录失败、发验证码按 IP 等）
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, reset_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS announcements (
   id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -495,6 +501,31 @@ def audit(conn, actor: str, action: str, detail: str = "", ip: str = "") -> None
     )
 
 
+def throttle_wait(conn, key: str, limit: int, window: int) -> int:
+    """窗口内次数已满时返回还需等待的秒数，0 表示放行。"""
+    r = one(conn, "SELECT count, reset_at FROM rate_limits WHERE key=?", (key,))
+    if not r or int(r["reset_at"]) <= now() or int(r["count"]) < limit:
+        return 0
+    return max(1, int(r["reset_at"]) - now())
+
+
+def throttle_hit(conn, key: str, window: int) -> None:
+    """记一次失败/触发；窗口过期后重新计数。"""
+    r = one(conn, "SELECT count, reset_at FROM rate_limits WHERE key=?", (key,))
+    if not r or int(r["reset_at"]) <= now():
+        conn.execute(
+            "INSERT INTO rate_limits(key,count,reset_at) VALUES(?,1,?) "
+            "ON CONFLICT(key) DO UPDATE SET count=1, reset_at=excluded.reset_at",
+            (key, now() + window),
+        )
+    else:
+        conn.execute("UPDATE rate_limits SET count=count+1 WHERE key=?", (key,))
+
+
+def throttle_clear(conn, key: str) -> None:
+    conn.execute("DELETE FROM rate_limits WHERE key=?", (key,))
+
+
 def _ensure_wal(conn) -> None:
     """两个容器同时启动时，切 WAL 需要排他锁，失败就等一会儿再试。"""
     for _ in range(40):
@@ -538,7 +569,8 @@ def _migrate(conn) -> None:
     adds = [("releases", "is_test", "INTEGER NOT NULL DEFAULT 0"),
             ("users", "is_tester", "INTEGER NOT NULL DEFAULT 0"),
             ("feedback", "reply", "TEXT NOT NULL DEFAULT ''"),
-            ("feedback", "replied_at", "INTEGER NOT NULL DEFAULT 0")]
+            ("feedback", "replied_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("verify_codes", "attempts", "INTEGER NOT NULL DEFAULT 0")]
     for t, c, d in adds:
         if not _col_exists(conn, t, c):
             conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (t, c, d))

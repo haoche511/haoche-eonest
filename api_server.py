@@ -10,10 +10,14 @@
 """
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
+import urllib.parse
 import urllib.request
 from math import asin, cos, radians, sin, sqrt
 
@@ -31,7 +35,7 @@ from core import (CODE_COOLDOWN, CODE_TTL, PAIR_CODE_TTL, MailError, all_setting
                   save_settings_snapshot, unbind_pair, DEFAULT_PREFS, new_code, now,
                   one, pair_code_left, pair_id_of, partner_of, resolve_map,
                   rotate_pair_codes, rows, send_code, set_setting, test_smtp,
-                  verify_password)
+                  throttle_clear, throttle_hit, throttle_wait, verify_password)
 
 _bind_pair = bind_pair
 
@@ -85,6 +89,10 @@ app.mount("/static", StaticFiles(directory=core.STATIC_DIR), name="static")
 
 MAX_MEDIA = 9
 MAX_DATA_URL = 4_000_000     # 单张 base64 上限，前端压到 1280px 一般 200KB
+CODE_MAX_ATTEMPTS = 5        # 同一张验证码最多输错几次就作废
+LOGIN_MAX_FAIL = 8           # 同一邮箱 15 分钟内最多失败次数
+LOGIN_IP_MAX_FAIL = 30       # 同一 IP 15 分钟内最多失败次数
+LOGIN_WINDOW = 15 * 60
 
 
 def ok(data=None, **extra) -> JSONResponse:
@@ -133,19 +141,91 @@ def media_urls(media_json: str) -> list:
 
 
 def clean_media(items, limit: int = MAX_MEDIA) -> list:
-    """只收 data:image / http(s) 的地址，超长的丢掉。"""
+    """只收 data:image 的地址（不收外链，避免借相册/笔记把访问者引到第三方），超长的丢掉。"""
     out = []
     for it in (items or [])[:limit]:
         u = it.get("url") if isinstance(it, dict) else it
         if not isinstance(u, str):
             continue
         u = u.strip()
-        if not u.startswith(("data:image/", "http://", "https://")):
+        if not u.startswith("data:image/"):
             continue
         if len(u) > MAX_DATA_URL:
             continue
         out.append({"url": u})
     return out
+
+
+# -------------------------------------------------------------------------
+# 服务端抓取 URL 的安全校验（防止 SSRF）
+# -------------------------------------------------------------------------
+class UnsafeURL(ValueError):
+    pass
+
+
+# 禁止抓取的目标：本机回环、链路本地（含云元数据 169.254.169.254）、
+# 容器/私网桥段 172.16/12、CGNAT（含 100.100.100.200）、组播和保留段。
+# 10/8 和 192.168/16 放行，留给「自家 NAS」这一合法场景（见 App 内 NAS 音乐库）。
+_BLOCKED_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+
+def _addr_blocked(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr.split("%")[0])
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    for net in _BLOCKED_NETS:
+        if ip.version == net.version and ip in net:
+            return True
+    return False
+
+
+def _validate_remote_url(url: str) -> None:
+    """用户提交给服务端抓取的地址：只允许 http(s)，且解析后不能落在禁止网段。"""
+    try:
+        u = urllib.parse.urlparse(url)
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:
+        raise UnsafeURL("地址格式不对")
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise UnsafeURL("地址要以 http:// 或 https:// 开头")
+    if u.username or u.password:
+        raise UnsafeURL("地址里不要带账号密码")
+    try:
+        infos = socket.getaddrinfo(u.hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise UnsafeURL("地址解析不了，检查域名是否正确")
+    if not infos:
+        raise UnsafeURL("地址解析不了，检查域名是否正确")
+    for info in infos:
+        if _addr_blocked(info[4][0]):
+            raise UnsafeURL("出于安全考虑，不能访问本机或内网保留地址")
+
+
+class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """重定向的每一跳都重新校验，防止公网地址 302 到内网。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_remote_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+_SAFE_OPENER = urllib.request.build_opener(_CheckedRedirectHandler)
 
 
 # =========================================================================
@@ -363,10 +443,17 @@ def health():
 
 
 @app.get("/api/app/update")
-def app_update(code: int = 0, uid: int = 0):
+def app_update(request: Request, code: int = 0, uid: int = 0):
     """一次给出最高版本：老版本也能直接升到最新，不必一版一版升。
     skipped = 当前版本与最新之间被一起跳过的版本数
     draft  = 后台存着但还没发布的最高版本（用来解释「为什么还看不到更新」）"""
+    # 只有带着本人有效 token 的请求才按测试用户处理，避免用 uid 探测谁是测试用户
+    tester_uid = 0
+    if uid:
+        tok = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        sess = get_session(tok)
+        if sess and int(sess["uid"]) == int(uid):
+            tester_uid = int(uid)
     with db() as conn:
         rel = one(conn, "SELECT version,version_code,notes,download_url,force_update,is_test "
                         "FROM releases WHERE active=1 AND published=1 AND is_test=0 "
@@ -374,8 +461,8 @@ def app_update(code: int = 0, uid: int = 0):
         draft = one(conn, "SELECT version,version_code FROM releases "
                           "WHERE published=0 AND is_test=0 ORDER BY version_code DESC LIMIT 1")
         tester = False
-        if uid:
-            ur = one(conn, "SELECT is_tester FROM users WHERE id=?", (int(uid),))
+        if tester_uid:
+            ur = one(conn, "SELECT is_tester FROM users WHERE id=?", (tester_uid,))
             tester = bool(ur and int(ur["is_tester"] or 0) == 1)
         if tester:
             tv = one(conn, "SELECT version,version_code,notes,download_url,force_update,is_test "
@@ -455,7 +542,12 @@ async def send_code_api(request: Request):
         return fail("邮箱格式不正确")
     if purpose not in ("register", "reset"):
         return fail("未知用途")
+    ip = client_ip(request)
+    ip_key = f"sendcode:ip:{ip}"
     with db() as conn:
+        wait = throttle_wait(conn, ip_key, 10, 3600)
+        if wait:
+            return fail("发送太频繁，请稍后再试", 429)
         exists = one(conn, "SELECT id FROM users WHERE email=?", (email,))
         if purpose == "register" and exists:
             return fail("该邮箱已注册，请直接登录")
@@ -469,6 +561,7 @@ async def send_code_api(request: Request):
         if last and now() - last["created_at"] < CODE_COOLDOWN:
             return fail(f"发送太频繁，请 {CODE_COOLDOWN - (now() - last['created_at'])} 秒后再试")
         code = new_code()
+        throttle_hit(conn, ip_key, 3600)
         conn.execute("INSERT INTO verify_codes(email,code,purpose,expires_at,created_at) "
                      "VALUES(?,?,?,?,?)", (email, code, purpose, now() + CODE_TTL, now()))
     try:
@@ -495,13 +588,18 @@ async def register_api(request: Request):
         if one(conn, "SELECT id FROM users WHERE email=?", (email,)):
             return fail("该邮箱已注册")
         if all_settings(conn).get("mail_verify", "1") == "1":
-            row = one(conn, "SELECT * FROM verify_codes WHERE email=? AND purpose='register' "
-                            "AND used=0 ORDER BY created_at DESC LIMIT 1", (email,))
+            row = one(conn, "SELECT rowid AS _rid, * FROM verify_codes WHERE email=? "
+                            "AND purpose='register' AND used=0 "
+                            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (email,))
             if not row:
                 return fail("请先获取验证码")
             if row["expires_at"] < now():
                 return fail("验证码已过期，请重新获取")
-            if row["code"] != code:
+            if int(row["attempts"] or 0) >= CODE_MAX_ATTEMPTS:
+                return fail("验证码错误次数过多，请重新获取")
+            if not hmac.compare_digest(str(row["code"]), code):
+                conn.execute("UPDATE verify_codes SET attempts=attempts+1 WHERE rowid=?",
+                             (row["_rid"],))
                 return fail("验证码不正确")
         conn.execute("INSERT INTO users(email,password_hash,nickname,role,status,"
                      "email_verified,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -518,17 +616,27 @@ async def register_api(request: Request):
 @app.post("/api/auth/login")
 async def login_api(request: Request):
     form = await request.form()
-    email = str(form.get("email", "")).strip().lower()
+    email = str(form.get("email", "")).strip().lower()[:254]
     password = str(form.get("password", ""))
+    ip = client_ip(request)
+    em_key = f"login:em:{email}"
+    ip_key = f"login:ip:{ip}"
     with db() as conn:
+        wait = throttle_wait(conn, em_key, LOGIN_MAX_FAIL, LOGIN_WINDOW) or \
+            throttle_wait(conn, ip_key, LOGIN_IP_MAX_FAIL, LOGIN_WINDOW)
+        if wait:
+            return fail(f"登录失败次数过多，请 {max(1, (wait + 59) // 60)} 分钟后再试", 429)
         u = one(conn, "SELECT * FROM users WHERE email=?", (email,))
         if not u or not verify_password(password, u["password_hash"]):
-            log.warning("登录失败 %s ip=%s", email, client_ip(request))
+            throttle_hit(conn, em_key, LOGIN_WINDOW)
+            throttle_hit(conn, ip_key, LOGIN_WINDOW)
+            log.warning("登录失败 %s ip=%s", email, ip)
             return fail("邮箱或密码错误", 401)
         if u["status"] == "banned":
             return fail("账号已被停用，请联系管理员", 403)
+        throttle_clear(conn, em_key)
         conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (now(), u["id"]))
-        audit(conn, email, "login", "App 登录", client_ip(request))
+        audit(conn, email, "login", "App 登录", ip)
         token = core.create_session(conn, u["id"], u["email"], "user")
     log.info("登录 %s", email)
     return ok({"token": token,
@@ -545,9 +653,18 @@ async def reset_api(request: Request):
     if len(password) < 8:
         return fail("密码至少 8 位")
     with db() as conn:
-        row = one(conn, "SELECT * FROM verify_codes WHERE email=? AND purpose='reset' "
-                        "AND used=0 ORDER BY created_at DESC LIMIT 1", (email,))
-        if not row or row["expires_at"] < now() or row["code"] != code:
+        row = one(conn, "SELECT rowid AS _rid, * FROM verify_codes WHERE email=? "
+                        "AND purpose='reset' AND used=0 "
+                        "ORDER BY created_at DESC, rowid DESC LIMIT 1", (email,))
+        if not row:
+            return fail("验证码无效或已过期")
+        if int(row["attempts"] or 0) >= CODE_MAX_ATTEMPTS:
+            return fail("验证码错误次数过多，请重新获取")
+        if row["expires_at"] < now():
+            return fail("验证码无效或已过期")
+        if not hmac.compare_digest(str(row["code"]), code):
+            conn.execute("UPDATE verify_codes SET attempts=attempts+1 WHERE rowid=?",
+                         (row["_rid"],))
             return fail("验证码无效或已过期")
         conn.execute("UPDATE users SET password_hash=? WHERE email=?",
                      (hash_password(password), email))
@@ -852,7 +969,7 @@ def ui_bootstrap(request: Request):
             loc["mine"] = {"lat": mine_loc["lat"], "lng": mine_loc["lng"],
                            "acc": mine_loc["accuracy"], "label": mine_loc["label"],
                            "at": mine_loc["updated_at"]}
-        if partner_id:
+        if partner_id and prof["prefs"].get("share_location", False):
             other = one(conn, "SELECT lat,lng,accuracy,label,updated_at FROM locations "
                               "WHERE pair_id=? AND uid=?", (pid, partner_id))
             if other and other["updated_at"]:
@@ -935,15 +1052,16 @@ def album_list(request: Request):
     u = require_user(request)
     with db() as conn:
         pid = pair_id_of(conn, u["uid"])
-        rs = rows(conn, "SELECT a.id,a.note,a.media_json,a.created_at,us.nickname "
-                        "FROM album_items a JOIN users us ON us.id=a.uploader_uid "
+        rs = rows(conn, "SELECT a.id,a.note,a.media_json,a.created_at,"
+                        "COALESCE(us.nickname,'') AS nickname "
+                        "FROM album_items a LEFT JOIN users us ON us.id=a.uploader_uid "
                         "WHERE a.pair_id=? AND a.deleted=0 ORDER BY a.created_at DESC", (pid,))
     out = []
     for r in rs:
         n = len(media_urls(r["media_json"]))
         if n:
             out.append({"id": r["id"], "note": r["note"], "count": n,
-                        "at": r["created_at"], "author": r["nickname"], "cover": 0})
+                        "at": r["created_at"], "author": r["nickname"] or "已注销用户", "cover": 0})
     return ok(out)
 
 
@@ -998,19 +1116,26 @@ def ui_photo(item_id: str, request: Request, i: int = 0, dl: int = 0):
     src = urls[i]
     if src.startswith("data:"):
         head, _, b64 = src.partition(",")
-        mime = head[5:].split(";")[0] or "image/jpeg"
+        mime = (head[5:].split(";")[0] or "image/jpeg").strip().lower()
         try:
             import base64
             raw = base64.b64decode(b64)
         except Exception:
             raise HTTPException(500, "图片数据损坏")
         hdrs = {"Cache-Control": "private, max-age=86400"}
+        if mime not in ("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"):
+            # 非位图（例如 image/svg+xml）不当网页渲染，一律按附件下载
+            mime = "application/octet-stream"
+            dl = 1
         if dl:
-            ext = "png" if "png" in mime else ("webp" if "webp" in mime else "jpg")
+            ext = "png" if "png" in mime else ("webp" if "webp" in mime else
+                  ("gif" if "gif" in mime else "jpg"))
             hdrs["Content-Disposition"] = (
                 f'attachment; filename="eonest-{item_id}-{i}.{ext}"')
         return Response(content=raw, media_type=mime, headers=hdrs)
-    return RedirectResponse(src, status_code=302)
+    if src.startswith(("http://", "https://")):
+        return RedirectResponse(src, status_code=302)
+    raise HTTPException(404, "图片不存在")
 
 
 # =========================================================================
@@ -1174,10 +1299,11 @@ async def ui_feedback(request: Request):
                      (u["uid"], now() - 86400))["c"]
         if recent >= 5:
             return fail("今天已经提交过 5 条了，明天再来吧")
+        us = one(conn, "SELECT nickname FROM users WHERE id=?", (u["uid"],))
         conn.execute("INSERT INTO feedback(uid,email,nickname,kind,content,contact,status,created_at) "
                      "VALUES(?,?,?,?,?,?,?,?)",
-                     (u["uid"], u.get("email", ""), u.get("nickname", ""), kind,
-                      content[:2000], contact, "open", now()))
+                     (u["uid"], u.get("email", ""), (us["nickname"] if us else "") or "",
+                      kind, content[:2000], contact, "open", now()))
     log.info("收到反馈 uid=%s kind=%s len=%s", u["uid"], kind, len(content))
     return ok({"received": True})
 
@@ -1341,7 +1467,10 @@ async def ui_nas_save(request: Request):
     url = str(form.get("url", "")).strip()
     if url and not url.startswith(("http://", "https://")):
         return fail("地址要以 http:// 或 https:// 开头")
-    fetched = _import_dir(url) if url else []
+    try:
+        fetched = _import_dir(url, safe=True) if url else []
+    except UnsafeURL as e:
+        return fail(str(e), 400)
     with db() as conn:
         pid = pair_id_of(conn, u["uid"])
         _save_profile(conn, pid, nas_url=url)
@@ -1359,15 +1488,21 @@ def _pub_src(x: dict) -> dict:
     return {k: v for k, v in x.items() if k != "inline"}
 
 
-def _import_dir(url: str, text: str = "") -> list:
-    """抓 HTTP 目录下的音频文件；text 不为空时直接用（后台直接传的 js/m3u）。"""
+def _import_dir(url: str, text: str = "", safe: bool = False) -> list:
+    """抓 HTTP 目录下的音频文件；text 不为空时直接用（后台直接传的 js/m3u）。
+    safe=True 用于用户提交的地址：校验目标不是本机/内网保留段，并逐跳检查重定向。"""
     if text:
         html = text
     elif url:
+        if safe:
+            _validate_remote_url(url)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Eonest/1.1"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            opener = _SAFE_OPENER.open if safe else urllib.request.urlopen
+            with opener(req, timeout=8) as resp:
                 html = resp.read(300_000).decode("utf-8", "ignore")
+        except UnsafeURL:
+            raise
         except Exception as e:
             log.warning("音乐目录抓取失败 %s: %s", url, e)
             return []
@@ -1385,12 +1520,17 @@ def _import_dir(url: str, text: str = "") -> list:
     return out
 
 
-def _import_m3u(url: str, text: str = "") -> list:
+def _import_m3u(url: str, text: str = "", safe: bool = False) -> list:
     if not text:
+        if safe:
+            _validate_remote_url(url)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Eonest/1.1"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            opener = _SAFE_OPENER.open if safe else urllib.request.urlopen
+            with opener(req, timeout=10) as resp:
                 text = resp.read(500_000).decode("utf-8", "ignore")
+        except UnsafeURL:
+            raise
         except Exception as e:
             log.warning("m3u 抓取失败 %s: %s", url, e)
             return []
